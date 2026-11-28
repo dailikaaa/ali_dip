@@ -1,10 +1,10 @@
-const DEFAULT_MODEL = "grok-4.3";
+const DEFAULT_MODEL = "openai/gpt-oss-20b";
 const MAX_HISTORY_MESSAGES = 8;
 const MAX_HISTORY_MESSAGE_CHARS = 1200;
 const MAX_ALICE_TEXT = 1024;
 const TOTAL_RESPONSE_BUDGET_MS = 3600;
 const SERPER_TIMEOUT_MS = 600;
-const GROK_TIMEOUT_MS = 2500;
+const GROQ_TIMEOUT_MS = 2500;
 
 const SYSTEM_PROMPT = [
   "Ты — полезный голосовой помощник в навыке Яндекс Алисы.",
@@ -110,31 +110,29 @@ async function searchWeb(query, timeoutMs) {
   }
 }
 
-async function askGrok(text, history, searchContext, timeoutMs) {
-  const key = process.env.XAI_API_KEY;
-  if (!key) throw new Error("MISSING_XAI_KEY");
+async function askGroq(text, history, searchContext, timeoutMs) {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) throw new Error("MISSING_GROQ_KEY");
   if (timeoutMs < 250) throw new Error("TIME_BUDGET_EXHAUSTED");
 
-  const model = String(process.env.XAI_MODEL || DEFAULT_MODEL).trim();
-  if (!/^[A-Za-z0-9._-]+$/.test(model)) throw new Error("INVALID_MODEL_NAME");
-
-  // xAI Responses API accepts a role-based input array. The local Alice history
-  // uses "model" for assistant turns, so convert it to the API's "assistant" role.
-  const input = [
-    { role: "system", content: SYSTEM_PROMPT },
-    ...safeHistory(history).map(item => ({
-      role: item.role === "model" ? "assistant" : "user",
-      content: item.text
-    }))
-  ];
+  const model = String(process.env.GROQ_MODEL || DEFAULT_MODEL).trim();
+  if (!/^[A-Za-z0-9._/-]+$/.test(model)) throw new Error("INVALID_MODEL_NAME");
 
   const prompt = searchContext
     ? `${text}\n\nРезультаты поиска в интернете:\n${searchContext}\nИспользуй их только там, где они относятся к вопросу.`
     : text;
-  input.push({ role: "user", content: prompt });
+
+  const messages = [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...safeHistory(history).map(item => ({
+      role: item.role === "model" ? "assistant" : "user",
+      content: item.text
+    })),
+    { role: "user", content: prompt }
+  ];
 
   const { response, data } = await fetchJson(
-    "https://api.x.ai/v1/responses",
+    "https://api.groq.com/openai/v1/chat/completions",
     {
       method: "POST",
       headers: {
@@ -143,56 +141,44 @@ async function askGrok(text, history, searchContext, timeoutMs) {
       },
       body: JSON.stringify({
         model,
-        input,
-        max_output_tokens: 240,
-        // grok-4.3 supports "none"; this keeps voice responses latency-focused.
-        reasoning: { effort: "none" }
+        messages,
+        temperature: 0.5,
+        max_completion_tokens: 240,
+        stream: false,
+        // Для GPT-OSS не передаём внутренние рассуждения в текст ответа.
+        include_reasoning: false
       })
     },
-    Math.min(GROK_TIMEOUT_MS, timeoutMs)
+    Math.min(GROQ_TIMEOUT_MS, timeoutMs)
   );
 
   if (!response.ok) {
     const status = Number(response.status);
-    console.error("Grok request failed with HTTP", status);
-    if (status === 401 || status === 403) throw new Error("XAI_KEY_REJECTED");
-    if (status === 429) throw new Error("XAI_QUOTA");
-    if (status === 404) throw new Error("XAI_MODEL_NOT_FOUND");
-    throw new Error("XAI_REQUEST_FAILED");
+    const apiMessage = String(data?.error?.message || "").slice(0, 300);
+    console.error("Groq request failed with HTTP", status, apiMessage);
+    if (status === 401 || status === 403) throw new Error("GROQ_KEY_REJECTED");
+    if (status === 429) throw new Error("GROQ_QUOTA");
+    if (status === 400) throw new Error("GROQ_BAD_REQUEST");
+    throw new Error("GROQ_REQUEST_FAILED");
   }
 
-  // Responses API may expose output_text directly; keep a fallback for the
-  // structured output array returned by the REST endpoint.
-  let answer = typeof data?.output_text === "string" ? data.output_text.trim() : "";
-  if (!answer && Array.isArray(data?.output)) {
-    answer = data.output
-      .filter(item => item?.type === "message")
-      .flatMap(item => Array.isArray(item.content) ? item.content : [])
-      .filter(part => part?.type === "output_text" && typeof part.text === "string")
-      .map(part => part.text)
-      .join("")
-      .trim();
+  const answer = data?.choices?.[0]?.message?.content;
+  if (typeof answer !== "string" || !answer.trim()) {
+    throw new Error("GROQ_EMPTY_RESPONSE");
   }
-
-  if (!answer) {
-    if (data?.status === "incomplete") console.warn("Grok returned an incomplete response.");
-    throw new Error("XAI_EMPTY_RESPONSE");
-  }
-  return answer;
+  return answer.trim();
 }
 
 function errorForUser(error) {
   switch (error?.message) {
-    case "MISSING_XAI_KEY":
-      return "Сервер пока не настроен. Проверьте переменную XAI_API_KEY в настройках Vercel.";
-    case "XAI_KEY_REJECTED":
-      return "Не удалось подключиться к Grok. Проверьте API-ключ xAI в настройках Vercel.";
-    case "XAI_QUOTA":
-      return "Сейчас превышен лимит запросов к Grok. Попробуйте немного позже.";
-    case "XAI_BLOCKED":
-      return "Я не смогла обработать этот запрос. Попробуйте спросить иначе.";
-    case "XAI_MODEL_NOT_FOUND":
-      return "Указанная модель Grok недоступна. Проверьте переменную XAI_MODEL в настройках Vercel.";
+    case "MISSING_GROQ_KEY":
+      return "Сервер пока не настроен. Проверьте переменную GROQ_API_KEY в настройках Vercel.";
+    case "GROQ_KEY_REJECTED":
+      return "Не удалось подключиться к Groq. Проверьте API-ключ в настройках Vercel.";
+    case "GROQ_QUOTA":
+      return "Сейчас превышен лимит запросов Groq. Попробуйте немного позже.";
+    case "GROQ_BAD_REQUEST":
+      return "Сервис нейросети отклонил запрос. Проверьте выбранную модель Groq.";
     case "TIME_BUDGET_EXHAUSTED":
     case "AbortError":
       return "Не успела подготовить ответ. Попробуйте задать вопрос ещё раз, чуть короче.";
@@ -205,7 +191,7 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({
       ok: true,
-      service: "alice-grok-serper",
+      service: "alice-groq-serper",
       message: "Webhook is ready. Yandex Dialogs should send POST requests to /api."
     });
   }
@@ -232,15 +218,15 @@ export default async function handler(req, res) {
   try {
     let searchContext = "";
     if (isSearchIntent(text) && process.env.SERPER_API_KEY) {
-      // Search has a very short budget because Alice expects a response within 4.5 seconds.
+      // Поиск ограничен по времени: Алиса ожидает быстрый ответ.
       searchContext = await searchWeb(text, Math.min(SERPER_TIMEOUT_MS, Math.max(0, remainingMs() - 2600)));
     }
 
-    const answer = await askGrok(
+    const answer = await askGroq(
       text,
       oldHistory,
       searchContext,
-      Math.max(0, Math.min(GROK_TIMEOUT_MS, remainingMs() - 600))
+      Math.max(0, Math.min(GROQ_TIMEOUT_MS, remainingMs() - 600))
     );
 
     const history = [
@@ -257,4 +243,4 @@ export default async function handler(req, res) {
   }
 }
 
-export { aliceResponse, fitAliceText, isSearchIntent, safeHistory, askGrok };
+export { aliceResponse, fitAliceText, isSearchIntent, safeHistory };
